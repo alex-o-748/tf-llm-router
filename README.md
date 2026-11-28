@@ -222,7 +222,7 @@ Everything is an envvar; nothing is committed. On Toolforge use
 | `LIFTWING_USER_AGENT` | descriptive UA naming this repo |
 | `LIFTWING_PROXY_URL` | unset (Wikimedia endpoints are reachable directly) |
 | `HF_BASE` | `https://router.huggingface.co/v1/chat/completions` |
-| `HF_ALLOWED_MODELS` | `openai/gpt-oss-20b,Qwen/Qwen3-32B,deepseek-ai/DeepSeek-V3.2-Exp` |
+| `HF_ALLOWED_MODELS` | `openai/gpt-oss-20b,Qwen/Qwen3-32B,deepseek-ai/DeepSeek-V3.2-Exp,zai-org/GLM-5.3,zai-org/GLM-5.3-Flash` |
 | `HF_MAX_TOKENS` | `16384` |
 | `HF_MAX_BODY_BYTES` | `204800` |
 | `HF_TIMEOUT_MS` | `60000` |
