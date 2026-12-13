@@ -13,6 +13,9 @@ server.listen(config.port, () => {
   if (!config.liftwing.token) {
     console.warn("  LIFTWING_TOKEN not set — Lift Wing calls use the anonymous rate-limit tier");
   }
+  if (config.apiKeys.length === 0) {
+    console.warn("  ROUTER_API_KEYS not set — every caller, the batch job included, is rate-limited as anonymous");
+  }
   if (!config.hf.token) {
     console.warn("  HF_TOKEN not set — /hf will fail upstream auth");
   }

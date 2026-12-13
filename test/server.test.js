@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { loadConfig } from "../lib/config.js";
-import { createServer } from "../lib/server.js";
+import { clientIp, createServer } from "../lib/server.js";
 
 const WIKI_ORIGIN = "https://en.wikipedia.org";
 
@@ -415,21 +415,133 @@ test("an unreachable upstream returns 502", async () => {
   }
 });
 
-test("the rate limiter is off by default and enforced when configured", async () => {
-  await withServers(async ({ proxy }) => {
-    for (let i = 0; i < 5; i += 1) {
-      assert.equal((await post(proxy, "/liftwing", VALID_REQUEST)).status, 200);
-    }
-  });
+test("anonymous callers get a global limit by default, no per-client one", async () => {
+  const config = loadConfig({});
+  assert.equal(config.rateLimitPerMinute, 0);
+  assert.equal(config.globalRateLimitPerMinute, 60);
+  assert.deepEqual(config.apiKeys, []);
+});
 
+test("the per-client limit returns 429 with retry-after once exceeded", async () => {
   await withServers(
     async ({ proxy }) => {
       assert.equal((await post(proxy, "/liftwing", VALID_REQUEST)).status, 200);
       assert.equal((await post(proxy, "/liftwing", VALID_REQUEST)).status, 200);
       const third = await post(proxy, "/liftwing", VALID_REQUEST);
       assert.equal(third.status, 429);
+      const retryAfter = Number(third.headers.get("retry-after"));
+      assert.ok(retryAfter >= 1 && retryAfter <= 60);
+      assert.equal(third.headers.get("access-control-allow-origin"), WIKI_ORIGIN);
     },
-    { RATE_LIMIT_PER_MIN: "2" },
+    { RATE_LIMIT_PER_MIN: "2", RATE_LIMIT_GLOBAL_PER_MIN: "0" },
+  );
+});
+
+test("a forged leftmost X-Forwarded-For entry does not open a new bucket", async () => {
+  await withServers(
+    async ({ proxy }) => {
+      // The proxy in front appends the real address on the right; the caller
+      // varies what they put on the left.
+      const as = (forged) => post(proxy, "/liftwing", VALID_REQUEST, {
+        "X-Forwarded-For": `${forged}, 203.0.113.7`,
+      });
+      assert.equal((await as("198.51.100.1")).status, 200);
+      assert.equal((await as("198.51.100.2")).status, 429);
+      // A different real client still has its own bucket.
+      const other = await post(proxy, "/liftwing", VALID_REQUEST, {
+        "X-Forwarded-For": "198.51.100.1, 203.0.113.8",
+      });
+      assert.equal(other.status, 200);
+    },
+    { RATE_LIMIT_PER_MIN: "1", RATE_LIMIT_GLOBAL_PER_MIN: "0" },
+  );
+});
+
+test("clientIp counts trusted hops from the right", () => {
+  const req = (xff) => ({
+    headers: xff === undefined ? {} : { "x-forwarded-for": xff },
+    socket: { remoteAddress: "10.0.0.1" },
+  });
+  assert.equal(clientIp(req("1.1.1.1, 2.2.2.2, 3.3.3.3"), 1), "3.3.3.3");
+  assert.equal(clientIp(req("1.1.1.1, 2.2.2.2, 3.3.3.3"), 2), "2.2.2.2");
+  // Fewer entries than hops: all were added by trusted proxies.
+  assert.equal(clientIp(req("2.2.2.2"), 2), "2.2.2.2");
+  assert.equal(clientIp(req("1.1.1.1, 2.2.2.2"), 0), "10.0.0.1");
+  assert.equal(clientIp(req(undefined), 1), "10.0.0.1");
+});
+
+test("the global limit holds across different clients", async () => {
+  await withServers(
+    async ({ proxy }) => {
+      const from = (ip) => post(proxy, "/hf", { ...VALID_REQUEST, model: "Qwen/Qwen3-32B" }, {
+        "X-Forwarded-For": ip,
+      });
+      assert.equal((await from("203.0.113.1")).status, 200);
+      assert.equal((await from("203.0.113.2")).status, 200);
+      assert.equal((await from("203.0.113.3")).status, 429);
+    },
+    { RATE_LIMIT_PER_MIN: "5", RATE_LIMIT_GLOBAL_PER_MIN: "2" },
+  );
+});
+
+test("a request rejected by the per-client limit does not use up the global budget", async () => {
+  await withServers(
+    async ({ proxy }) => {
+      const from = (ip) => post(proxy, "/liftwing", VALID_REQUEST, { "X-Forwarded-For": ip });
+      assert.equal((await from("203.0.113.1")).status, 200);
+      for (let i = 0; i < 5; i += 1) {
+        assert.equal((await from("203.0.113.1")).status, 429);
+      }
+      assert.equal((await from("203.0.113.2")).status, 200);
+    },
+    { RATE_LIMIT_PER_MIN: "1", RATE_LIMIT_GLOBAL_PER_MIN: "2" },
+  );
+});
+
+const KEY_ENV = {
+  ROUTER_API_KEYS: "old-key, batch-secret",
+  RATE_LIMIT_PER_MIN: "1",
+  RATE_LIMIT_GLOBAL_PER_MIN: "1",
+};
+
+test("a caller with a valid API key is not rate-limited", async () => {
+  await withServers(async ({ stub, proxy }) => {
+    for (const key of ["batch-secret", "old-key", "batch-secret"]) {
+      const res = await post(proxy, "/liftwing", VALID_REQUEST, {
+        Authorization: `Bearer ${key}`,
+      });
+      assert.equal(res.status, 200);
+    }
+    // The caller's key is never forwarded; the upstream gets our JWT.
+    assert.equal(stub.lastRequest.headers.authorization, "Bearer header.payload.signature");
+    // Anonymous traffic is still limited alongside.
+    assert.equal((await post(proxy, "/liftwing", VALID_REQUEST)).status, 200);
+    assert.equal((await post(proxy, "/liftwing", VALID_REQUEST)).status, 429);
+  }, KEY_ENV);
+});
+
+test("a wrong or malformed API key is a 401, not a fallback to anonymous", async () => {
+  await withServers(async ({ stub, proxy }) => {
+    for (const auth of ["Bearer wrong", "Bearer batch-secre", "batch-secret", "Basic abc"]) {
+      stub.lastRequest = null;
+      const res = await post(proxy, "/liftwing", VALID_REQUEST, { Authorization: auth });
+      assert.equal(res.status, 401, auth);
+      assert.equal((await res.json()).error.message, "Invalid API key");
+      assert.equal(stub.lastRequest, null);
+    }
+  }, KEY_ENV);
+});
+
+test("with no keys configured, an Authorization header is ignored", async () => {
+  await withServers(
+    async ({ proxy }) => {
+      const send = () => post(proxy, "/liftwing", VALID_REQUEST, {
+        Authorization: "Bearer batch-secret",
+      });
+      assert.equal((await send()).status, 200);
+      assert.equal((await send()).status, 429);
+    },
+    { RATE_LIMIT_PER_MIN: "1" },
   );
 });
 
