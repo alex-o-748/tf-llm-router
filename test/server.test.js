@@ -415,9 +415,9 @@ test("an unreachable upstream returns 502", async () => {
   }
 });
 
-test("anonymous callers are rate-limited by default", async () => {
+test("anonymous callers get a global limit by default, no per-client one", async () => {
   const config = loadConfig({});
-  assert.equal(config.rateLimitPerMinute, 20);
+  assert.equal(config.rateLimitPerMinute, 0);
   assert.equal(config.globalRateLimitPerMinute, 60);
   assert.deepEqual(config.apiKeys, []);
 });

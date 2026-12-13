@@ -234,7 +234,7 @@ Everything is an envvar; nothing is committed. On Toolforge use
 | `HF_TIMEOUT_MS` | `60000` |
 | `HF_BILL_TO` | `wikimedia` |
 | `HF_PROXY_URL` | unset (Toolforge Kubernetes pods reach the general internet directly) |
-| `RATE_LIMIT_PER_MIN` | `20` per client, anonymous callers only (`0` disables) |
+| `RATE_LIMIT_PER_MIN` | `0` (off) — per-client limit for anonymous callers; useless on Toolforge, see below |
 | `RATE_LIMIT_GLOBAL_PER_MIN` | `60` across all anonymous callers (`0` disables) |
 | `TRUSTED_PROXY_HOPS` | `1` — see below |
 
@@ -260,35 +260,30 @@ anyone who finds its URL. CORS doesn't change that: it only restricts what a
 split by key, not by origin:
 
 - **With a valid `ROUTER_API_KEYS` key** (the batch job): no local limits.
-- **Without one** (the userscript, and everyone else): a per-client limit of
-  `RATE_LIMIT_PER_MIN` and a shared limit of `RATE_LIMIT_GLOBAL_PER_MIN`.
-  The global limit is what bounds spend, because it holds however clients are
-  identified. The per-client limit keeps one caller from using up the global
-  budget. Both are fixed one-minute windows, in memory, per pod.
+- **Without one** (the userscript, and everyone else): a shared limit of
+  `RATE_LIMIT_GLOBAL_PER_MIN` across all of them. This is what bounds spend.
+  It is a fixed one-minute window, in memory, per pod. 60/min is about 1
+  call/s, roughly what Lift Wing serves from one client anyway (measured
+  2026-12-12 in citation-checker-script).
 
-**Client identity.** A client is keyed by its address from `X-Forwarded-For`,
-counted `TRUSTED_PROXY_HOPS` entries from the right. Each proxy appends to that
-header, so entries on the left are whatever the caller sent. An earlier
-version took the leftmost entry, which let a caller choose a fresh bucket per
-request. If `TRUSTED_PROXY_HOPS` is too high, forged entries are trusted again;
-too low, and every client shares a proxy's address — stricter, but not
-bypassable. That is why the default is `1`.
+**No per-client limit on Toolforge.** Toolforge's front proxy hides visitor
+addresses and sends no `X-Forwarded-For`
+([T228500](https://phabricator.wikimedia.org/T228500)), so every request
+arrives from the same proxy address and a per-client limit would be one
+global bucket under another name. `RATE_LIMIT_PER_MIN` is therefore off by
+default. It is kept for hosting where client addresses are visible: there the
+client is the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` from the right
+(default `1`). Each proxy appends to that header, so entries further left are
+whatever the caller sent. An earlier version took the leftmost entry, which
+let a caller pick a fresh bucket per request.
 
-**Unverified on Toolforge:** what Toolforge's front proxy and ingress put in
-`X-Forwarded-For` isn't documented. A 2020 Phabricator comment
-([T135046](https://phabricator.wikimedia.org/T135046)) says the old proxy
-did not pass it to tools at all. If that is still true, every anonymous caller
-shares one bucket, and the effective limit for userscript users is
-`min(RATE_LIMIT_PER_MIN, RATE_LIMIT_GLOBAL_PER_MIN)`. To check, deploy a
-throwaway tool that echoes its request headers, and compare what arrives with
-your own address, then set `TRUSTED_PROXY_HOPS` to match.
-
-**Deploy order.** Without `ROUTER_API_KEYS`, the batch job is anonymous too
-and will hit the limits. Set the key and update the batch job to send it
-before deploying this version, or set `RATE_LIMIT_PER_MIN=0` and
-`RATE_LIMIT_GLOBAL_PER_MIN=0` until it does. The batch job can start sending
-the header before the envvar is set: with no keys configured, `Authorization`
-is ignored.
+**Deploy order.** Without a key, the server-side callers — the
+citation-checker sweeps (about 60 calls/min at `--concurrency=4`), the
+citation-verifier API (up to 30/min) and benchmark runs — are anonymous too,
+and would share the userscript's 60/min. Give them the key before deploying
+this version, or set `RATE_LIMIT_GLOBAL_PER_MIN=0` until they have it. They
+can start sending the header before `ROUTER_API_KEYS` is set: with no keys
+configured, `Authorization` is ignored.
 
 ## Local development
 
