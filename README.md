@@ -73,8 +73,12 @@ commands. The sibling batch service needs the same answer.
 }
 ```
 
-`Content-Type: application/json`. No `Authorization` header — the service
-injects any credential the upstream needs. `response_format` is optional and
+`Content-Type: application/json`. Browser callers send no `Authorization`
+header — the service injects any credential the upstream needs.
+Server-to-server callers (the batch job) send `Authorization: Bearer <key>`
+with a key from `ROUTER_API_KEYS`, which exempts them from the rate limits;
+see [Access control and rate limits](#access-control-and-rate-limits). That
+key is never forwarded upstream. `response_format` is optional and
 forwarded as-is; whether constrained decoding is honoured depends on the
 upstream vLLM configuration.
 
@@ -104,15 +108,16 @@ permanent one (`400`):
 | Non-POST on a route | `405` |
 | Malformed JSON / model not allowlisted | `400` |
 | Body over the size cap | `413` |
-| Local rate limit (if enabled) | `429` |
+| `Authorization` present but not a valid key (only when `ROUTER_API_KEYS` is set) | `401` |
+| Local rate limit (anonymous callers only) | `429`, with `retry-after` |
 | Upstream `401`/`403` | `502`, with the upstream detail in the message |
 | Any other upstream status | passed through verbatim, with `retry-after` |
 | Upstream unreachable | `502` |
 | Upstream timeout | `504` |
 
 Upstream `401`/`403` is the one status deliberately not passed through: it
-means *our* credential was rejected, not the caller's — they send no
-`Authorization` at all — so surfacing it would invite a retry the caller can
+means *our* credential was rejected, not the caller's — the caller's own key,
+if any, is checked locally and never reaches the upstream — so surfacing it would invite a retry the caller can
 never satisfy, and in a browser could trigger an auth prompt. The upstream
 reason is preserved in the message, because it is usually a User-Agent policy
 block or an expired token.
@@ -206,7 +211,8 @@ Everything is an envvar; nothing is committed. On Toolforge use
 | Envvar | Purpose |
 | --- | --- |
 | `LIFTWING_TOKEN` | Lift Wing approved-bot JWT. Optional — without it, calls use the anonymous tier. **Still required for rate-limit relief; see the warning above.** |
-| `HF_TOKEN` | HuggingFace inference token. Required for `/hf`. |
+| `HF_TOKEN` | HuggingFace inference token. Required for `/hf`. Use a fine-grained token whose only permission is calling Inference Providers — no repo read or write. |
+| `ROUTER_API_KEYS` | Comma-separated shared secrets for server-to-server callers. A caller sending `Authorization: Bearer <key>` skips the rate limits. Two keys let you rotate without downtime. Generate with `openssl rand -hex 32`. |
 
 ### Tunables
 
@@ -228,7 +234,9 @@ Everything is an envvar; nothing is committed. On Toolforge use
 | `HF_TIMEOUT_MS` | `60000` |
 | `HF_BILL_TO` | `wikimedia` |
 | `HF_PROXY_URL` | unset (Toolforge Kubernetes pods reach the general internet directly) |
-| `RATE_LIMIT_PER_MIN` | `0` (disabled) |
+| `RATE_LIMIT_PER_MIN` | `0` (off) — per-client limit for anonymous callers; useless on Toolforge, see below |
+| `RATE_LIMIT_GLOBAL_PER_MIN` | `60` across all anonymous callers (`0` disables) |
+| `TRUSTED_PROXY_HOPS` | `1` — see below |
 
 `HF_PROXY_URL` / `LIFTWING_PROXY_URL`: leave both unset on Toolforge. Pods on
 the current Kubernetes-based build service have direct internet egress —
@@ -242,11 +250,40 @@ The envvar and the `ProxyAgent` plumbing behind it (`lib/upstream.js`) are
 kept only in case some *other* outbound proxy is ever needed for a specific
 upstream — not because one is needed today.
 
-`RATE_LIMIT_PER_MIN`: the Worker had a per-IP cap of 20/min. It is ported but
-**off by default**, because the second consumer is a batch job calling from a
-single Toolforge IP, and a browser-tuned per-IP cap would throttle it
-immediately. Enable it only if abuse appears, and pick a value with the batch
-job's rate in mind.
+### Access control and rate limits
+
+Both routes spend credentials that belong to the tool — `HF_TOKEN` (billed to
+`HF_BILL_TO`) and the Lift Wing JWT's quota — and the service is reachable by
+anyone who finds its URL. CORS doesn't change that: it only restricts what a
+*browser* will let a page read, and `curl` can send
+`Origin: https://en.wikipedia.org` as easily as anything else. So callers are
+split by key, not by origin:
+
+- **With a valid `ROUTER_API_KEYS` key** (the batch job): no local limits.
+- **Without one** (the userscript, and everyone else): a shared limit of
+  `RATE_LIMIT_GLOBAL_PER_MIN` across all of them. This is what bounds spend.
+  It is a fixed one-minute window, in memory, per pod. 60/min is about 1
+  call/s, roughly what Lift Wing serves from one client anyway (measured
+  2026-12-12 in citation-checker-script).
+
+**No per-client limit on Toolforge.** Toolforge's front proxy hides visitor
+addresses and sends no `X-Forwarded-For`
+([T228500](https://phabricator.wikimedia.org/T228500)), so every request
+arrives from the same proxy address and a per-client limit would be one
+global bucket under another name. `RATE_LIMIT_PER_MIN` is therefore off by
+default. It is kept for hosting where client addresses are visible: there the
+client is the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` from the right
+(default `1`). Each proxy appends to that header, so entries further left are
+whatever the caller sent. An earlier version took the leftmost entry, which
+let a caller pick a fresh bucket per request.
+
+**Deploy order.** Without a key, the server-side callers — the
+citation-checker sweeps (about 60 calls/min at `--concurrency=4`), the
+citation-verifier API (up to 30/min) and benchmark runs — are anonymous too,
+and would share the userscript's 60/min. Give them the key before deploying
+this version, or set `RATE_LIMIT_GLOBAL_PER_MIN=0` until they have it. They
+can start sending the header before `ROUTER_API_KEYS` is set: with no keys
+configured, `Authorization` is ignored.
 
 ## Local development
 
@@ -278,6 +315,7 @@ become <toolname>
 
 toolforge envvars create LIFTWING_TOKEN     # paste value at the prompt
 toolforge envvars create HF_TOKEN
+toolforge envvars create ROUTER_API_KEYS    # also give this to the batch job
 
 toolforge build start https://github.com/alex-o-748/tf-llm-router
 toolforge build show                        # wait for success
